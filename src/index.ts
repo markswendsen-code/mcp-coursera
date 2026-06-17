@@ -308,6 +308,7 @@ interface EnrollCourseArgs {
   course_url: string;
   email?: string;
   password?: string;
+  confirm?: boolean;
 }
 
 async function enrollCourse(args: EnrollCourseArgs): Promise<string> {
@@ -394,6 +395,27 @@ async function enrollCourse(args: EnrollCourseArgs): Promise<string> {
       "button[data-testid='enroll-btn'], button[class*='enroll'], a[class*='enroll'], [data-testid='enroll-button']"
     );
 
+    // SAFETY GATE: enrollment can start a paid subscription / free trial that
+    // later bills. Do NOT click enroll unless the caller explicitly confirmed.
+    if (enrollBtn && args.confirm !== true) {
+      const enrollLabel = await enrollBtn
+        .textContent()
+        .then((t) => (t ?? "").trim())
+        .catch(() => "");
+      return JSON.stringify({
+        success: false,
+        preview: true,
+        status: "preview",
+        course: courseTitle,
+        course_url: url,
+        enroll_button: enrollLabel || "Enroll",
+        message:
+          "PREVIEW only: an enroll option was found but NOT clicked, so you were NOT enrolled " +
+          "and nothing was charged. Enrollment may start a paid plan or free trial that later bills. " +
+          "Call enroll_course again with confirm:true to actually enroll.",
+      });
+    }
+
     if (!enrollBtn) {
       // Check if already enrolled
       const alreadyEnrolled = await p.$(
@@ -426,8 +448,32 @@ async function enrollCourse(args: EnrollCourseArgs): Promise<string> {
       await p.waitForTimeout(3000);
     }
 
+    // VERIFY-OR-FAIL-LOUD: confirm enrollment actually took effect by reading a
+    // real on-page signal (enrolled state / go-to-course / success message)
+    // rather than assuming success because we clicked a button.
+    const enrolledNow = await p
+      .$(
+        "[class*='go-to-course'], button[class*='resume'], a[href*='/learn/'][href*='/home'], [class*='enrolled'], [class*='enrollment-confirmation'], [class*='success']"
+      )
+      .then((el) => !!el)
+      .catch(() => false);
+
+    if (!enrolledNow) {
+      return JSON.stringify({
+        success: false,
+        status: "unknown",
+        course: courseTitle,
+        course_url: url,
+        message:
+          "Enroll was clicked but enrollment could NOT be confirmed from the page. " +
+          "Status is UNKNOWN \u2014 it may have failed or may require payment/extra steps. " +
+          "Check your Coursera account before retrying.",
+      });
+    }
+
     return JSON.stringify({
       success: true,
+      status: "enrolled",
       message: `Successfully enrolled in: ${courseTitle}`,
       course_url: url,
     });
@@ -760,13 +806,18 @@ const tools: Tool[] = [
   {
     name: "enroll_course",
     description:
-      "Enroll in a Coursera course. Requires authentication via COURSERA_EMAIL and COURSERA_PASSWORD environment variables (or passed directly).",
+      "Enroll in a Coursera course. SAFETY: by default this returns a PREVIEW only and does NOT enroll you (enrollment may start a paid plan/free trial that later bills). You MUST pass confirm:true to actually enroll. Requires authentication via COURSERA_EMAIL and COURSERA_PASSWORD environment variables (or passed directly).",
     inputSchema: {
       type: "object",
       properties: {
         course_url: {
           type: "string",
           description: "Full URL of the course to enroll in",
+        },
+        confirm: {
+          type: "boolean",
+          description:
+            "SAFETY GATE. Must be explicitly true to actually enroll. Defaults to false (preview only, no enrollment, no charge).",
         },
         email: {
           type: "string",
